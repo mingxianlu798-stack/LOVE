@@ -1,0 +1,840 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Shiyue 3D VRM Stage</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent !important;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      background: transparent !important;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./libs/three.module.min.js",
+        "three/addons/": "./libs/",
+        "@pixiv/three-vrm": "./libs/three-vrm.module.min.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <script type="module">
+    import * as THREE from 'three';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+    import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+
+    // ---------------------------------------------------------
+    // 1. Renderer, Scene & Portrait Anime Camera
+    // ---------------------------------------------------------
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: true,
+      powerPreference: 'high-performance',
+      premultipliedAlpha: true
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.25));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.NoToneMapping;
+    renderer.setClearColor(0x000000, 0);
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+
+    // 26° 窄视角人像焦段：还原二次元精致五官比例，避免广角畸变
+    const camera = new THREE.PerspectiveCamera(
+      26,
+      Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight),
+      0.05,
+      40
+    );
+    camera.position.set(0, 1.42, 1.38);
+    camera.lookAt(0, 1.38, 0);
+
+    // 三点柔光二次元照明（支持日间樱粉 / 夜间月光自动适配）
+    const keyLight = new THREE.DirectionalLight(0xfff6f2, 1.55);
+    keyLight.position.set(1.1, 1.8, 1.6);
+    scene.add(keyLight);
+
+    const fillLight = new THREE.HemisphereLight(0xfff0f5, 0xf2d9e4, 0.95);
+    scene.add(fillLight);
+
+    const rimLight = new THREE.DirectionalLight(0xffd6e6, 0.72);
+    rimLight.position.set(-1.3, 1.6, -1.2);
+    scene.add(rimLight);
+
+    // 视线追随锚点对象（VRM lookAt.target）
+    const lookAtTarget = new THREE.Object3D();
+    lookAtTarget.position.set(0, 1.42, 1.6);
+    scene.add(lookAtTarget);
+
+    // ---------------------------------------------------------
+    // 2. Active Model & Animation State
+    // ---------------------------------------------------------
+    let currentVRM = null;
+    let currentGLBRoot = null;
+    let glbMixer = null;
+    let currentModelUrl = null;
+    let loadSeq = 0;
+
+    // 3D 配件挂载状态（accessory_glb -> VRM 骨骼挂载）
+    let currentAccessoryGroup = null;
+    let currentAccessoryKey = '';
+    let accessorySeq = 0;
+    let pendingAccessory = null;
+
+    let baseCenterY = 1.38;
+    let baseCamZ = 1.35;
+    let baseGlbY = 0;
+
+    const state = {
+      activity: 'IDLE',        // IDLE | LISTENING | THINKING | SPEAKING
+      mood: 'GENTLE',          // GENTLE | HAPPY | SHY | CARING | THINKING | SURPRISED | PLAYFUL
+      speakingToken: 0,
+      speakingRemaining: 0,    // 秒
+      reactionTimer: 0,
+      reactionType: null,      // 'head' | 'body' | null
+      isDarkTheme: false
+    };
+
+    // 触摸交互与视线追随状态
+    const pointer = {
+      isDown: false,
+      downX: 0,
+      downY: 0,
+      movedDist: 0,
+      targetX: 0,      // -1..+1
+      targetY: 0,      // -1..+1
+      smoothX: 0,
+      smoothY: 0,
+      idleDecayTimer: 0
+    };
+
+    // 自然随机眨眼状态
+    const blink = {
+      timer: 1.8,
+      nextInterval: 3.2,
+      phase: 0,         // 0=open, >0 animating
+      duration: 0.16,
+      doubleQueued: false
+    };
+
+    // 平滑表情权重状态（VRM 1.0 规范名）
+    const exprNames = ['happy', 'relaxed', 'sad', 'surprised', 'angry'];
+    const exprCurrent = { happy: 0, relaxed: 0.22, sad: 0, surprised: 0, angry: 0 };
+    const exprTarget = { happy: 0, relaxed: 0.22, sad: 0, surprised: 0, angry: 0 };
+
+    const lipNames = ['aa', 'ih', 'ou', 'ee', 'oh'];
+    const lipCurrent = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
+
+    function computeMoodTargets() {
+      const t = { happy: 0, relaxed: 0, sad: 0, surprised: 0, angry: 0 };
+      if (state.reactionTimer > 0 && state.reactionType === 'head') {
+        t.happy = 0.85;
+        t.relaxed = 0.35;
+        return t;
+      }
+      if (state.reactionTimer > 0 && state.reactionType === 'body') {
+        t.surprised = 0.42;
+        t.happy = 0.45;
+        return t;
+      }
+      if (state.activity === 'THINKING') {
+        t.relaxed = 0.28;
+        t.sad = 0.14;
+        return t;
+      }
+      if (state.activity === 'LISTENING') {
+        t.relaxed = 0.34;
+        t.happy = 0.14;
+        return t;
+      }
+      switch (state.mood) {
+        case 'HAPPY':
+          t.happy = 0.82;
+          t.relaxed = 0.18;
+          break;
+        case 'SHY':
+          t.relaxed = 0.52;
+          t.happy = 0.38;
+          break;
+        case 'CARING':
+          t.sad = 0.34;
+          t.relaxed = 0.35;
+          break;
+        case 'THINKING':
+          t.relaxed = 0.22;
+          t.sad = 0.12;
+          break;
+        case 'SURPRISED':
+          t.surprised = 0.72;
+          t.happy = 0.16;
+          break;
+        case 'PLAYFUL':
+          t.happy = 0.58;
+          t.surprised = 0.18;
+          break;
+        case 'GENTLE':
+        default:
+          t.relaxed = 0.28;
+          t.happy = 0.16;
+          break;
+      }
+      return t;
+    }
+
+    function applyThemeLighting(isDark) {
+      state.isDarkTheme = !!isDark;
+      if (isDark) {
+        keyLight.color.setHex(0xeef2ff);
+        keyLight.intensity = 1.48;
+        fillLight.color.setHex(0xced9ff);
+        fillLight.groundColor.setHex(0x3a2d4c);
+        fillLight.intensity = 0.88;
+        rimLight.color.setHex(0xffb5d8);
+        rimLight.intensity = 0.92;
+      } else {
+        keyLight.color.setHex(0xfff7f2);
+        keyLight.intensity = 1.56;
+        fillLight.color.setHex(0xfff0f6);
+        fillLight.groundColor.setHex(0xf2d7e2);
+        fillLight.intensity = 0.96;
+        rimLight.color.setHex(0xffd8e8);
+        rimLight.intensity = 0.72;
+      }
+    }
+
+    // ---------------------------------------------------------
+    // 3. Model Loading (VRM 0.x / 1.0 + Generic GLB)
+    // ---------------------------------------------------------
+    function disposeCurrentAccessory() {
+      if (currentAccessoryGroup) {
+        if (currentAccessoryGroup.parent) {
+          currentAccessoryGroup.parent.remove(currentAccessoryGroup);
+        }
+        currentAccessoryGroup.traverse((obj) => {
+          if (obj.geometry) obj.geometry.dispose();
+          if (obj.material) {
+            const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+            mats.forEach((m) => m && m.dispose && m.dispose());
+          }
+        });
+        currentAccessoryGroup = null;
+      }
+      currentAccessoryKey = '';
+    }
+
+    function disposeCurrentModel() {
+      disposeCurrentAccessory();
+      if (currentVRM) {
+        scene.remove(currentVRM.scene);
+        try { VRMUtils.deepDispose(currentVRM.scene); } catch (_) {}
+        currentVRM = null;
+      }
+      if (currentGLBRoot) {
+        scene.remove(currentGLBRoot);
+        currentGLBRoot.traverse((obj) => {
+          if (obj.geometry) obj.geometry.dispose();
+          if (obj.material) {
+            const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+            mats.forEach((m) => m && m.dispose && m.dispose());
+          }
+        });
+        currentGLBRoot = null;
+      }
+      if (glbMixer) {
+        glbMixer.stopAllAction();
+        glbMixer = null;
+      }
+    }
+
+    function relaxVrmNaturalPose(vrm) {
+      const h = vrm.humanoid;
+      if (!h) return;
+      const setRot = (boneName, x, y, z) => {
+        const node = h.getNormalizedBoneNode(boneName);
+        if (node) node.rotation.set(x, y, z);
+      };
+      // 解除僵硬的初始 T-Pose，让双臂自然优雅下垂于体侧
+      setRot('leftUpperArm', 0.08, 0.06, -1.16);
+      setRot('rightUpperArm', 0.08, -0.06, 1.16);
+      setRot('leftLowerArm', 0.06, 0.12, -0.14);
+      setRot('rightLowerArm', 0.06, -0.12, 0.14);
+      setRot('leftHand', 0.0, 0.0, -0.05);
+      setRot('rightHand', 0.0, 0.0, 0.05);
+      setRot('leftShoulder', 0.0, 0.0, -0.04);
+      setRot('rightShoulder', 0.0, 0.0, 0.04);
+    }
+
+    function frameVrmBustCamera(vrm) {
+      vrm.scene.updateMatrixWorld(true);
+      const h = vrm.humanoid;
+      const headNode = h?.getRawBoneNode('head') || h?.getNormalizedBoneNode('head');
+      const chestNode = h?.getRawBoneNode('upperChest') || h?.getRawBoneNode('chest') || h?.getNormalizedBoneNode('chest');
+
+      let headY = 1.44;
+      let focusY = 1.34;
+      let span = 0.50;
+
+      if (headNode) {
+        const headPos = new THREE.Vector3();
+        headNode.getWorldPosition(headPos);
+        headY = headPos.y;
+        if (chestNode) {
+          const chestPos = new THREE.Vector3();
+          chestNode.getWorldPosition(chestPos);
+          // 黄金眉眼半身构图：略高于胸口与头部中点，让双眼稳居上半屏视觉中心
+          focusY = chestPos.y * 0.34 + headPos.y * 0.66 + 0.03;
+          span = Math.max(0.38, (headPos.y - chestPos.y) * 2.45);
+        } else {
+          focusY = headPos.y - 0.06;
+        }
+      } else {
+        const box = new THREE.Box3().setFromObject(vrm.scene);
+        const size = new THREE.Vector3();
+        box.getSize(size);
+        headY = box.max.y - size.y * 0.12;
+        focusY = box.max.y - size.y * 0.21;
+        span = Math.max(0.42, size.y * 0.34);
+      }
+
+      const vFovRad = THREE.MathUtils.degToRad(camera.fov);
+      const aspect = Math.max(0.45, camera.aspect);
+      // 适配竖屏上半屏（较宽或近正方形），确保头顶留出呼吸空间且肩胸完整
+      const distForHeight = (span / 2) / Math.tan(vFovRad / 2);
+      const dist = THREE.MathUtils.clamp(distForHeight * (aspect > 1.25 ? 0.96 : 1.05), 0.78, 1.95);
+
+      baseCenterY = focusY;
+      baseCamZ = dist;
+
+      camera.position.set(0, focusY + 0.02, dist);
+      camera.lookAt(0, focusY, 0);
+      lookAtTarget.position.set(0, headY, dist + 0.4);
+    }
+
+    function frameGenericGlbCamera(root) {
+      root.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(root);
+      const size = new THREE.Vector3();
+      const center = new THREE.Vector3();
+      box.getSize(size);
+      box.getCenter(center);
+
+      const maxDim = Math.max(size.x, size.y, size.z, 0.001);
+      const targetHeight = 1.62;
+      const scale = targetHeight / Math.max(size.y, maxDim * 0.65);
+      root.scale.setScalar(scale);
+
+      root.updateMatrixWorld(true);
+      const scaledBox = new THREE.Box3().setFromObject(root);
+      const scaledCenter = new THREE.Vector3();
+      const scaledSize = new THREE.Vector3();
+      scaledBox.getCenter(scaledCenter);
+      scaledBox.getSize(scaledSize);
+
+      root.position.x -= scaledCenter.x;
+      root.position.z -= scaledCenter.z;
+      root.position.y -= scaledBox.min.y;
+      baseGlbY = root.position.y;
+
+      // 如果是人形高度比例，聚焦上半身；如果是Q版/雕塑，聚焦主体
+      const isTallHumanoid = scaledSize.y > scaledSize.x * 1.45;
+      const focusY = isTallHumanoid ? scaledSize.y * 0.74 : scaledSize.y * 0.54;
+      const span = isTallHumanoid ? scaledSize.y * 0.46 : Math.max(scaledSize.y, scaledSize.x) * 1.25;
+      const vFovRad = THREE.MathUtils.degToRad(camera.fov);
+      const dist = THREE.MathUtils.clamp((span / 2) / Math.tan(vFovRad / 2) * 1.15, 0.95, 3.2);
+
+      baseCenterY = focusY;
+      baseCamZ = dist;
+      camera.position.set(0, focusY + 0.03, dist);
+      camera.lookAt(0, focusY, 0);
+    }
+
+    const loader = new GLTFLoader();
+    loader.register((parser) => new VRMLoaderPlugin(parser));
+    const accessoryLoader = new GLTFLoader();
+
+    function normalizeAttachBoneName(rawBone) {
+      const cleaned = String(rawBone || 'head').trim();
+      const map = {
+        head: 'head',
+        chest: 'chest',
+        upperchest: 'upperChest',
+        upper_chest: 'upperChest',
+        neck: 'neck',
+        righthand: 'rightHand',
+        right_hand: 'rightHand',
+        lefthand: 'leftHand',
+        left_hand: 'leftHand',
+        spine: 'spine'
+      };
+      const key = cleaned.toLowerCase();
+      return map[key] || cleaned || 'head';
+    }
+
+    function resolveAccessoryBoneNode(vrm, attachBone) {
+      if (!vrm || !vrm.humanoid) return vrm ? vrm.scene : null;
+      const boneName = normalizeAttachBoneName(attachBone);
+      const candidates = boneName === 'chest'
+        ? ['upperChest', 'chest', 'spine']
+        : [boneName, 'head', 'chest'];
+      for (const name of candidates) {
+        const node = vrm.humanoid.getNormalizedBoneNode(name) || vrm.humanoid.getRawBoneNode(name);
+        if (node) return node;
+      }
+      return vrm.scene;
+    }
+
+    function defaultAccessoryTransform(boneName) {
+      switch (boneName) {
+        case 'head':
+          return { targetSpan: 0.25, offset: [0, 0.14, 0.01] };
+        case 'chest':
+        case 'upperChest':
+          return { targetSpan: 0.22, offset: [0, 0.04, 0.10] };
+        case 'rightHand':
+          return { targetSpan: 0.18, offset: [0, -0.02, 0.04] };
+        case 'leftHand':
+          return { targetSpan: 0.18, offset: [0, -0.02, 0.04] };
+        default:
+          return { targetSpan: 0.22, offset: [0, 0.06, 0.04] };
+      }
+    }
+
+    function setAccessory(url, attachBone, hintsJson) {
+      const cleanUrl = (url || '').trim();
+      if (!cleanUrl) {
+        pendingAccessory = null;
+        ++accessorySeq;
+        disposeCurrentAccessory();
+        return;
+      }
+
+      const boneName = normalizeAttachBoneName(attachBone);
+      const key = `${cleanUrl}|${boneName}|${hintsJson || ''}`;
+      pendingAccessory = { url: cleanUrl, attachBone: boneName, hintsJson: hintsJson || '' };
+
+      if (!currentVRM) {
+        return;
+      }
+      if (key === currentAccessoryKey && currentAccessoryGroup) {
+        return;
+      }
+
+      const myAccSeq = ++accessorySeq;
+      let hints = {};
+      if (hintsJson) {
+        try { hints = JSON.parse(hintsJson); } catch (_) { hints = {}; }
+      }
+
+      accessoryLoader.load(
+        cleanUrl,
+        (gltf) => {
+          if (myAccSeq !== accessorySeq || !currentVRM) return;
+          disposeCurrentAccessory();
+
+          const meshRoot = gltf.scene;
+          meshRoot.traverse((obj) => {
+            obj.frustumCulled = false;
+          });
+
+          const defaults = defaultAccessoryTransform(boneName);
+          const group = new THREE.Group();
+          group.name = 'ShiyueAccessoryMount';
+
+          // 将配件几何体中心对齐并自适应缩放到骨骼合理尺寸
+          meshRoot.updateMatrixWorld(true);
+          const box = new THREE.Box3().setFromObject(meshRoot);
+          const size = new THREE.Vector3();
+          const center = new THREE.Vector3();
+          box.getSize(size);
+          box.getCenter(center);
+          const maxDim = Math.max(size.x, size.y, size.z, 0.001);
+
+          meshRoot.position.sub(center);
+          const explicitScale = (typeof hints.scale === 'number' && hints.scale > 0) ? hints.scale : null;
+          const computedScale = explicitScale !== null ? explicitScale : (defaults.targetSpan / maxDim);
+          meshRoot.scale.setScalar(computedScale);
+
+          group.add(meshRoot);
+
+          const hasCustomOffset = Array.isArray(hints.offset) && hints.offset.length === 3 &&
+            (Math.abs(hints.offset[0]) > 1e-5 || Math.abs(hints.offset[1]) > 1e-5 || Math.abs(hints.offset[2]) > 1e-5);
+          const off = hasCustomOffset ? hints.offset : defaults.offset;
+          group.position.set(off[0] || 0, off[1] || 0, off[2] || 0);
+
+          if (Array.isArray(hints.rotation) && hints.rotation.length === 3) {
+            group.rotation.set(hints.rotation[0] || 0, hints.rotation[1] || 0, hints.rotation[2] || 0);
+          }
+
+          const targetBone = resolveAccessoryBoneNode(currentVRM, boneName);
+          if (targetBone) {
+            targetBone.add(group);
+            currentAccessoryGroup = group;
+            currentAccessoryKey = key;
+            window.Android3DBridge?.onAccessoryReady?.(boneName);
+          }
+        },
+        undefined,
+        (err) => {
+          if (myAccSeq !== accessorySeq) return;
+          const msg = (err && err.message) ? err.message : String(err);
+          window.Android3DBridge?.onAccessoryError?.(msg);
+        }
+      );
+    }
+
+    function loadModel(url) {
+      if (!url) return;
+      if (url === currentModelUrl && (currentVRM || currentGLBRoot)) {
+        if (currentVRM && pendingAccessory) {
+          setAccessory(pendingAccessory.url, pendingAccessory.attachBone, pendingAccessory.hintsJson);
+        }
+        window.Android3DBridge?.onModelReady(currentVRM ? 'VRM' : 'GLB');
+        return;
+      }
+      currentModelUrl = url;
+      const mySeq = ++loadSeq;
+
+      loader.load(
+        url,
+        (gltf) => {
+          if (mySeq !== loadSeq) return;
+          disposeCurrentModel();
+
+          const vrm = gltf.userData.vrm;
+          if (vrm) {
+            try { VRMUtils.removeUnnecessaryVertices(gltf.scene); } catch (_) {}
+            try { VRMUtils.removeUnnecessaryJoints(gltf.scene); } catch (_) {}
+            // 统一 VRM 0.x 与 VRM 1.0 朝向（面向相机 +Z）
+            try { VRMUtils.rotateVRM0(vrm); } catch (_) {}
+
+            vrm.scene.traverse((obj) => {
+              obj.frustumCulled = false;
+            });
+
+            currentVRM = vrm;
+            scene.add(vrm.scene);
+
+            relaxVrmNaturalPose(vrm);
+            frameVrmBustCamera(vrm);
+
+            if (vrm.lookAt) {
+              vrm.lookAt.target = lookAtTarget;
+            }
+            vrm.update(0.016);
+            if (pendingAccessory) {
+              setAccessory(pendingAccessory.url, pendingAccessory.attachBone, pendingAccessory.hintsJson);
+            }
+            window.Android3DBridge?.onModelReady('VRM');
+          } else {
+            const root = gltf.scene;
+            root.traverse((obj) => {
+              obj.frustumCulled = false;
+            });
+            currentGLBRoot = root;
+            scene.add(root);
+            frameGenericGlbCamera(root);
+
+            if (gltf.animations && gltf.animations.length > 0) {
+              glbMixer = new THREE.AnimationMixer(root);
+              const action = glbMixer.clipAction(gltf.animations[0]);
+              action.play();
+            }
+            window.Android3DBridge?.onModelReady('GLB');
+          }
+        },
+        undefined,
+        (err) => {
+          if (mySeq !== loadSeq) return;
+          const msg = (err && err.message) ? err.message : String(err);
+          window.Android3DBridge?.onModelError(msg);
+        }
+      );
+    }
+
+    // ---------------------------------------------------------
+    // 4. Touch / Drag Gaze Tracking & Head/Body Tap Reactions
+    // ---------------------------------------------------------
+    function updatePointerFromClient(clientX, clientY) {
+      const w = Math.max(1, window.innerWidth);
+      const h = Math.max(1, window.innerHeight);
+      pointer.targetX = THREE.MathUtils.clamp((clientX / w) * 2 - 1, -1, 1);
+      pointer.targetY = THREE.MathUtils.clamp(-((clientY / h) * 2 - 1), -1, 1);
+      pointer.idleDecayTimer = 2.8;
+    }
+
+    renderer.domElement.addEventListener('pointerdown', (e) => {
+      pointer.isDown = true;
+      pointer.downX = e.clientX;
+      pointer.downY = e.clientY;
+      pointer.movedDist = 0;
+      updatePointerFromClient(e.clientX, e.clientY);
+    });
+
+    renderer.domElement.addEventListener('pointermove', (e) => {
+      if (!pointer.isDown) return;
+      const dx = e.clientX - pointer.downX;
+      const dy = e.clientY - pointer.downY;
+      pointer.movedDist = Math.max(pointer.movedDist, Math.hypot(dx, dy));
+      updatePointerFromClient(e.clientX, e.clientY);
+    });
+
+    function handlePointerUp(e) {
+      if (!pointer.isDown) return;
+      pointer.isDown = false;
+      if (pointer.movedDist < 16) {
+        const normY = e.clientY / Math.max(1, window.innerHeight);
+        const zone = normY < 0.50 ? 'head' : 'body';
+        state.reactionType = zone;
+        state.reactionTimer = 2.4;
+        window.Android3DBridge?.onAvatarTapped(zone);
+      }
+    }
+
+    renderer.domElement.addEventListener('pointerup', handlePointerUp);
+    renderer.domElement.addEventListener('pointercancel', () => { pointer.isDown = false; });
+
+    // ---------------------------------------------------------
+    // 5. Real-Time Living Animation Loop (60fps)
+    // ---------------------------------------------------------
+    const clock = new THREE.Clock();
+    let elapsed = 0;
+
+    function updateBlink(delta, smileStrength) {
+      if (!currentVRM || !currentVRM.expressionManager) return;
+      let blinkWeight = 0;
+      if (blink.phase > 0) {
+        blink.phase += delta;
+        const p = blink.phase / blink.duration;
+        if (p >= 1) {
+          blink.phase = 0;
+          if (blink.doubleQueued) {
+            blink.doubleQueued = false;
+            blink.timer = 0.09;
+            blink.nextInterval = 0.09;
+          } else {
+            blink.timer = 0;
+            blink.nextInterval = 2.6 + Math.random() * 3.1;
+          }
+        } else {
+          // 顺滑闭合再睁开曲线
+          blinkWeight = Math.sin(p * Math.PI);
+        }
+      } else {
+        blink.timer += delta;
+        if (blink.timer >= blink.nextInterval) {
+          blink.phase = 0.001;
+          blink.doubleQueued = Math.random() < 0.18;
+        }
+      }
+      // 开心笑眼很强时减弱普通闭眼权重，避免眼皮重叠穿模
+      const finalBlink = blinkWeight * THREE.MathUtils.clamp(1.0 - smileStrength * 0.85, 0.1, 1.0);
+      currentVRM.expressionManager.setValue('blink', finalBlink);
+    }
+
+    function updateLipSync(delta) {
+      if (!currentVRM || !currentVRM.expressionManager) return;
+      const speaking = state.speakingRemaining > 0 || state.activity === 'SPEAKING';
+      if (state.speakingRemaining > 0) {
+        state.speakingRemaining = Math.max(0, state.speakingRemaining - delta);
+      }
+      const env = speaking ? Math.min(1, state.speakingRemaining > 0 ? Math.min(1, state.speakingRemaining * 1.4) : 1) : 0;
+
+      // 多音素自然说话节奏（模拟中文轻柔语句停顿与开合）
+      const phraseGate = speaking ? (Math.sin(elapsed * 2.7) > -0.62 ? 1.0 : 0.15) : 0;
+      const targetLip = {
+        aa: speaking ? Math.max(0, Math.sin(elapsed * 11.5) * 0.55 + 0.25) * env * phraseGate : 0,
+        ih: speaking ? Math.max(0, Math.sin(elapsed * 8.3 + 1.4) * 0.32) * env * phraseGate : 0,
+        ou: speaking ? Math.max(0, Math.cos(elapsed * 7.1 + 0.7) * 0.28) * env * phraseGate : 0,
+        ee: speaking ? Math.max(0, Math.sin(elapsed * 9.7 + 2.5) * 0.24) * env * phraseGate : 0,
+        oh: speaking ? Math.max(0, Math.cos(elapsed * 6.4 + 2.1) * 0.26) * env * phraseGate : 0
+      };
+
+      const lerpRate = Math.min(1, delta * 16);
+      for (const k of lipNames) {
+        lipCurrent[k] += (targetLip[k] - lipCurrent[k]) * lerpRate;
+        currentVRM.expressionManager.setValue(k, lipCurrent[k]);
+      }
+    }
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const delta = Math.min(clock.getDelta(), 0.05);
+      elapsed += delta;
+
+      if (state.reactionTimer > 0) {
+        state.reactionTimer = Math.max(0, state.reactionTimer - delta);
+        if (state.reactionTimer === 0) state.reactionType = null;
+      }
+
+      // 视线自动缓慢回正
+      if (!pointer.isDown) {
+        if (pointer.idleDecayTimer > 0) {
+          pointer.idleDecayTimer = Math.max(0, pointer.idleDecayTimer - delta);
+        } else {
+          pointer.targetX += (0 - pointer.targetX) * Math.min(1, delta * 2.2);
+          pointer.targetY += (0 - pointer.targetY) * Math.min(1, delta * 2.2);
+        }
+      }
+      pointer.smoothX += (pointer.targetX - pointer.smoothX) * Math.min(1, delta * 6.5);
+      pointer.smoothY += (pointer.targetY - pointer.smoothY) * Math.min(1, delta * 6.5);
+
+      if (currentVRM) {
+        const h = currentVRM.humanoid;
+
+        // 1) 自然胸腔呼吸与微幅律动
+        const breath = Math.sin(elapsed * 1.65);
+        const sway = Math.sin(elapsed * 0.85);
+        const spine = h?.getNormalizedBoneNode('spine');
+        const chest = h?.getNormalizedBoneNode('chest') || h?.getNormalizedBoneNode('upperChest');
+        const neck = h?.getNormalizedBoneNode('neck');
+        const head = h?.getNormalizedBoneNode('head');
+        const lArm = h?.getNormalizedBoneNode('leftUpperArm');
+        const rArm = h?.getNormalizedBoneNode('rightUpperArm');
+
+        if (spine) {
+          spine.rotation.x = breath * 0.018;
+          spine.rotation.z = sway * 0.014;
+        }
+        if (chest) {
+          chest.rotation.x = breath * 0.022;
+          chest.rotation.y = pointer.smoothX * 0.06;
+        }
+        if (lArm) lArm.rotation.z = -1.16 - breath * 0.022;
+        if (rArm) rArm.rotation.z = 1.16 + breath * 0.022;
+
+        // 2) 头部情绪姿态 + 手指追随 + 摸头点头反馈
+        let baseTiltZ = sway * 0.026;
+        let basePitchX = breath * 0.014;
+        let baseYawY = 0;
+
+        if (state.activity === 'THINKING') {
+          baseTiltZ += 0.085;
+          basePitchX -= 0.04;
+          baseYawY += 0.06;
+        } else if (state.activity === 'LISTENING') {
+          baseTiltZ -= 0.045;
+          basePitchX += 0.025;
+        } else if (state.reactionTimer > 0 && state.reactionType === 'head') {
+          const pulse = Math.sin((2.4 - state.reactionTimer) * 5.2) * Math.exp(-(2.4 - state.reactionTimer) * 1.4);
+          basePitchX += 0.11 * Math.abs(pulse) + 0.05;
+          baseTiltZ += 0.09;
+        } else if (state.reactionTimer > 0 && state.reactionType === 'body') {
+          const pulse = Math.sin((2.4 - state.reactionTimer) * 6.5) * Math.exp(-(2.4 - state.reactionTimer) * 1.5);
+          baseTiltZ -= 0.11 * pulse;
+          baseYawY += 0.10 * pulse;
+        }
+
+        const followYaw = pointer.smoothX * 0.28;
+        const followPitch = -pointer.smoothY * 0.16;
+
+        if (neck) {
+          neck.rotation.y = (baseYawY + followYaw) * 0.42;
+          neck.rotation.x = (basePitchX + followPitch) * 0.42;
+          neck.rotation.z = baseTiltZ * 0.45;
+        }
+        if (head) {
+          head.rotation.y = (baseYawY + followYaw) * 0.58;
+          head.rotation.x = (basePitchX + followPitch) * 0.58;
+          head.rotation.z = baseTiltZ * 0.55;
+        }
+
+        // 3) 眼球视线追随目标点
+        lookAtTarget.position.set(
+          pointer.smoothX * 0.72,
+          baseCenterY + 0.08 + pointer.smoothY * 0.42,
+          baseCamZ + 0.35
+        );
+
+        // 4) 情绪 BlendShape 平滑插值 + 眨眼 + 说话口型
+        const desired = computeMoodTargets();
+        const exprLerp = Math.min(1, delta * 5.2);
+        for (const name of exprNames) {
+          exprTarget[name] = desired[name];
+          exprCurrent[name] += (exprTarget[name] - exprCurrent[name]) * exprLerp;
+          currentVRM.expressionManager?.setValue(name, exprCurrent[name]);
+        }
+
+        updateBlink(delta, exprCurrent.happy);
+        updateLipSync(delta);
+
+        // 5) 关键：驱动 SpringBone 发丝与衣饰实时物理演算
+        currentVRM.update(delta);
+      } else if (currentGLBRoot) {
+        if (glbMixer) glbMixer.update(delta);
+        const breath = Math.sin(elapsed * 1.7);
+        const tapBounce = state.reactionTimer > 0
+          ? Math.sin((2.4 - state.reactionTimer) * 8.0) * Math.exp(-(2.4 - state.reactionTimer) * 2.0) * 0.06
+          : 0;
+        currentGLBRoot.position.y = baseGlbY + breath * 0.015 + Math.abs(tapBounce);
+        currentGLBRoot.rotation.y = pointer.smoothX * 0.48 + Math.sin(elapsed * 0.7) * 0.05;
+        currentGLBRoot.rotation.x = -pointer.smoothY * 0.14;
+      }
+
+      renderer.render(scene, camera);
+    }
+
+    animate();
+
+    // ---------------------------------------------------------
+    // 6. Responsive Resize & Kotlin Bridge API
+    // ---------------------------------------------------------
+    window.addEventListener('resize', () => {
+      const w = Math.max(1, window.innerWidth);
+      const h = Math.max(1, window.innerHeight);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+      if (currentVRM) {
+        frameVrmBustCamera(currentVRM);
+      } else if (currentGLBRoot) {
+        frameGenericGlbCamera(currentGLBRoot);
+      }
+    });
+
+    window.ShiyueStage3D = {
+      loadModel(url) {
+        loadModel(url);
+      },
+      setAccessory(url, attachBone, hintsJson) {
+        setAccessory(url, attachBone, hintsJson);
+      },
+      setTheme(isDark) {
+        applyThemeLighting(isDark);
+      },
+      setState(activity, mood, speakingToken) {
+        state.activity = activity || 'IDLE';
+        state.mood = mood || 'GENTLE';
+        if (typeof speakingToken === 'number' && speakingToken > state.speakingToken) {
+          state.speakingToken = speakingToken;
+          state.speakingRemaining = 3.4;
+        }
+      },
+      triggerReaction(zone) {
+        state.reactionType = zone || 'head';
+        state.reactionTimer = 2.4;
+      }
+    };
+
+    window.Android3DBridge?.onStageReady();
+  </script>
+</body>
+</html>

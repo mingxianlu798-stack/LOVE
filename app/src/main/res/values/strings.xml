@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">爱情拾记</string>
+    <string name="tab_now">此刻</string>
+    <string name="tab_river">长河</string>
+    <string name="tab_memory">记忆</string>
+    <string name="settings_title">设置与扩展</string>
+    <string name="back_content_desc">返回</string>
+    <string name="settings_content_desc">打开设置</string>
+    <string name="send_content_desc">发送消息</string>
+    <string name="chat_input_placeholder">随口说一句就好…</string>
+    <string name="api_key_banner_hint">填上 DeepSeek 钥匙就能开始和她聊</string>
+    <string name="api_key_banner_action">去填写</string>
+</resources>

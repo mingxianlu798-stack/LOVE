@@ -1,0 +1,11 @@
+[
+  {
+    "id": "shiyue_vrm_default",
+    "displayName": "拾月·3D原身",
+    "tagline": "开源 VRM 1.0 二次元 3D 实时骨骼，支持眨眼、发丝物理与情绪表情",
+    "assetFile": "shiyue_vrm_default.vrm",
+    "format": "VRM",
+    "source": "https://raw.githubusercontent.com/vrm-c/vrm-specification/master/samples/Seed-san/vrm/Seed-san.vrm",
+    "updatedAt": "2026-11-28T07:22:40.696315+00:00"
+  }
+]

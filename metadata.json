@@ -1,0 +1,6 @@
+{
+  "name": "爱情拾记",
+  "description": "住在手机里的私人伴侣应用：本地类脑神经元联想记忆与双层人格防偏移引擎、真实可核对原话的晚间日记时间长河、纯本机零账号与一键备份迁移，并预留桌面伴侣与智能眼镜视觉多模态扩展总线。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

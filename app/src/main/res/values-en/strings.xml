@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">Aiqing Shiji</string>
+    <string name="tab_now">Now</string>
+    <string name="tab_river">River</string>
+    <string name="tab_memory">Memory</string>
+    <string name="settings_title">Settings &amp; Extensions</string>
+    <string name="back_content_desc">Back</string>
+    <string name="settings_content_desc">Open settings</string>
+    <string name="send_content_desc">Send message</string>
+    <string name="chat_input_placeholder">Say anything on your mind…</string>
+    <string name="api_key_banner_hint">Add your API key to start chatting</string>
+    <string name="api_key_banner_action">Configure</string>
+</resources>
